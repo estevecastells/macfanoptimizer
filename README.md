@@ -227,6 +227,15 @@ Repository layout:
 
 Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first. Pull requests are reviewed once a week.
 
+## More open-source macOS apps
+
+- **[MacBrightness](https://github.com/estevecastells/macbrightness)** — External monitor brightness over DDC/CI from the menu bar and brightness keys (BetterDisplay alternative)
+- **[MenuNest](https://github.com/estevecastells/menunest)** — Group macOS menu bar icons in a dropdown bar below the notch (Bartender / Ice alternative)
+- **[MacDimScreen](https://github.com/estevecastells/macdimscreen)** — Warm and dim your Mac screen after sunset, including on M5 Macs (f.lux alternative)
+- **[WebcamBright](https://github.com/estevecastells/webcam-bright)** — Auto exposure for your face instead of the window behind you on USB webcams
+- **[MacDetour](https://github.com/estevecastells/macdetour)** — Menu bar switch that routes only blocked IPs through your own SSH tunnel
+- **[Vroom](https://github.com/estevecastells/vroom)** — Record screen, camera and mic to your own Cloudflare R2 with instant share links (Loom alternative)
+
 ## License
 
 [MIT](LICENSE)
