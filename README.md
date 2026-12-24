@@ -161,6 +161,15 @@ tar -xzf macfanoptimizer-macos-arm64.tar.gz
 sudo ./macfanoptimizer/install.sh
 ```
 
+### Homebrew
+
+Installs `MacFanOptimizer.app` (the `fand` root fan service still needs the one-line installer above):
+
+```sh
+brew tap estevecastells/tap
+brew install --cask --no-quarantine estevecastells/tap/macfanoptimizer
+```
+
 ### From source
 
 You need [Rust](https://rustup.rs) and the Xcode Command Line Tools (`xcode-select --install`). Full Xcode is not required.
@@ -235,6 +244,8 @@ Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first. Pull r
 - **[WebcamBright](https://github.com/estevecastells/webcam-bright)** — Auto exposure for your face instead of the window behind you on USB webcams
 - **[MacDetour](https://github.com/estevecastells/macdetour)** — Menu bar switch that routes only blocked IPs through your own SSH tunnel
 - **[Vroom](https://github.com/estevecastells/vroom)** — Record screen, camera and mic to your own Cloudflare R2 with instant share links (Loom alternative)
+
+Install any of these via Homebrew: `brew tap estevecastells/tap` ([homebrew-tap](https://github.com/estevecastells/homebrew-tap)).
 
 ## License
 
