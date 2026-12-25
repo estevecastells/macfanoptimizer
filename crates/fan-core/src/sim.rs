@@ -450,4 +450,36 @@ mod tests {
             max.final_die_c
         );
     }
+
+    #[test]
+    fn cold_wake_after_heavy_load_stays_quiet() {
+        let cfg = smart(Profile::Balanced);
+        let mut engine = Engine::new(SimHardware::new(), cfg.clone()).unwrap();
+        let dt = cfg.poll_interval_ms as f64 / 1000.0;
+        // Run under heavy load until fans are near max.
+        let mut t = 0.0;
+        for _ in 0..100 {
+            engine.tick(t);
+            engine.hardware_mut().advance(dt, 75.0);
+            t += dt;
+        }
+        assert!(engine.hardware().fan_rpm(0) > 6000.0);
+
+        // Simulate sleep: 1 hour passes, die cools to idle, macOS resets fans.
+        engine.hardware_mut().system_reset();
+        engine.hardware_mut().die_c = 35.0;
+        for _ in 0..20 {
+            engine.hardware_mut().advance(1.0, 6.0);
+        }
+        t += 3600.0;
+
+        // First ticks after wake must remain idle (macOS control, fans off).
+        for _ in 0..5 {
+            let s = engine.tick(t);
+            assert_eq!((s.decision, s.reason), (Decision::System, Reason::Idle));
+            assert_eq!(s.fans[0].commanded_rpm, None);
+            engine.hardware_mut().advance(dt, 6.0);
+            t += dt;
+        }
+    }
 }
