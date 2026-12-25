@@ -18,6 +18,30 @@ use serde::{Deserialize, Serialize};
 /// Width of the proportional safety band below `critical_c` in fixed mode.
 pub const SAFETY_BAND_C: f64 = 10.0;
 
+/// A gap between ticks longer than this means the machine was asleep or stalled.
+pub(crate) fn sleep_gap_s(cfg: &Config) -> f64 {
+    (cfg.poll_interval_ms as f64 / 1000.0 * 5.0).max(10.0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ModeKind {
+    System,
+    Smart,
+    Fixed,
+    Max,
+}
+
+impl From<&Mode> for ModeKind {
+    fn from(m: &Mode) -> Self {
+        match m {
+            Mode::System => ModeKind::System,
+            Mode::Smart => ModeKind::Smart,
+            Mode::Fixed { .. } => ModeKind::Fixed,
+            Mode::Max => ModeKind::Max,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Decision {
@@ -53,6 +77,7 @@ pub enum Reason {
 pub struct Controller {
     smoothed: Option<f64>,
     last_time: Option<f64>,
+    last_mode: Option<ModeKind>,
     duty: f64,
     active: bool,
     below_since: Option<f64>,
@@ -89,29 +114,46 @@ impl Controller {
     }
 
     fn step(&mut self, cfg: &Config, raw_temp: Option<f64>, now: f64) -> (Decision, Reason) {
-        let poll_s = cfg.poll_interval_ms as f64 / 1000.0;
-        let dt = match self.last_time {
+        let mut dt = match self.last_time {
             Some(t) if now >= t => now - t,
             _ => 0.0,
         };
         self.last_time = Some(now);
 
-        // A long gap means we were asleep or stalled: old smoothing state is meaningless.
-        if dt > (poll_s * 5.0).max(10.0) {
+        // A long gap means we were asleep or stalled: pre-sleep smoothing, duty
+        // hold, and critical latch are stale, so start fresh from this reading.
+        if dt > sleep_gap_s(cfg) {
             self.smoothed = None;
+            self.duty = 0.0;
+            self.active = false;
             self.below_since = None;
+            self.critical = false;
+            self.failures = 0;
+            self.last = None;
+            dt = 0.0;
         }
 
+        let mode_kind = ModeKind::from(&cfg.mode);
+
         let Some(raw) = raw_temp else {
-            self.failures += 1;
+            if mode_kind == ModeKind::System {
+                self.active = false;
+                self.duty = 0.0;
+                self.below_since = None;
+                self.critical = false;
+                self.last_mode = Some(mode_kind);
+                return (Decision::System, Reason::Normal);
+            }
+            self.failures = self.failures.saturating_add(1);
             if self.failures >= cfg.safety.max_sensor_failures {
                 self.active = false;
                 self.duty = 0.0;
+                self.below_since = None;
                 return (Decision::System, Reason::SensorFailure);
             }
             return match self.last {
-                Some((d, _)) => (d, Reason::SensorGlitch),
-                None => (Decision::System, Reason::SensorGlitch),
+                Some((d, _)) if self.last_mode == Some(mode_kind) => (d, Reason::SensorGlitch),
+                _ => (Decision::System, Reason::SensorGlitch),
             };
         };
         self.failures = 0;
@@ -131,6 +173,7 @@ impl Controller {
             self.duty = 0.0;
             self.below_since = None;
             self.critical = false;
+            self.last_mode = Some(mode_kind);
             return (Decision::System, Reason::Normal);
         }
 
@@ -146,14 +189,30 @@ impl Controller {
             self.active = true;
             self.duty = 100.0;
             self.below_since = None;
+            self.last_mode = Some(mode_kind);
             return (Decision::Duty { pct: 100.0 }, Reason::Critical);
         }
+
+        // Switching modes must not carry the previous mode's duty/hold state
+        // into the new mode (e.g. Max/Smart duty leaking into Fixed's safety
+        // floor as a false Protecting warning, or Max holding 100 % in Smart).
+        let mode_changed = self.last_mode.is_some_and(|prev| prev != mode_kind);
+        self.last_mode = Some(mode_kind);
+        let track_dt = if mode_changed {
+            self.active = false;
+            self.duty = 0.0;
+            self.below_since = None;
+            0.0
+        } else {
+            dt
+        };
 
         match cfg.mode {
             Mode::System => unreachable!(),
             Mode::Max => {
                 self.active = true;
                 self.duty = 100.0;
+                self.below_since = None;
                 (Decision::Duty { pct: 100.0 }, Reason::Normal)
             }
             Mode::Fixed { rpm } => {
@@ -162,13 +221,13 @@ impl Controller {
                 // fixed speed that can't hold the load settles instead of oscillating.
                 let c = cfg.safety.critical_c;
                 let curve = Curve::new(vec![(c - SAFETY_BAND_C, 0.0), (c, 100.0)]).expect("valid safety curve");
-                self.track(cfg, &curve, t, dt, now);
+                self.track(cfg, &curve, t, track_dt, now);
                 let floor_pct = if self.active { self.duty } else { 0.0 };
                 let reason = if floor_pct > 0.0 { Reason::Protecting } else { Reason::Normal };
                 (Decision::Rpm { rpm, floor_pct }, reason)
             }
             Mode::Smart => {
-                self.track(cfg, &cfg.curve(), t, dt, now);
+                self.track(cfg, &cfg.curve(), t, track_dt, now);
                 if self.active {
                     (Decision::Duty { pct: self.duty }, Reason::Normal)
                 } else {
@@ -354,5 +413,84 @@ mod tests {
         c.update(&cfg, Some(40.0), 0.0);
         c.update(&cfg, Some(80.0), 3600.0);
         assert_eq!(c.smoothed(), Some(80.0));
+    }
+
+    #[test]
+    fn long_gap_resets_duty_and_critical_state() {
+        let cfg = cfg();
+        let mut c = Controller::new();
+        // Go to critical (100% duty) before sleeping.
+        assert_eq!(c.update(&cfg, Some(98.0), 0.0), (Decision::Duty { pct: 100.0 }, Reason::Critical));
+        // Wake up an hour later on a cool chip: must stay idle instead of blasting max fans for 80 s.
+        assert_eq!(c.update(&cfg, Some(40.0), 3600.0), (Decision::System, Reason::Idle));
+        assert_eq!(c.duty(), 0.0);
+
+        // Waking up warm after a sleep gap should jump straight to the curve.
+        c.update(&cfg, Some(40.0), 3601.0);
+        assert_eq!(c.update(&cfg, Some(70.0), 7200.0), (Decision::Duty { pct: 50.0 }, Reason::Normal));
+    }
+
+    #[test]
+    fn switching_to_fixed_does_not_leak_previous_mode_duty() {
+        let mut cfg = cfg();
+        cfg.tuning.rise_tau_s = 0.0;
+        cfg.mode = Mode::Max;
+        let mut c = Controller::new();
+        assert_eq!(c.update(&cfg, Some(55.0), 0.0), (Decision::Duty { pct: 100.0 }, Reason::Normal));
+
+        // Switching Max -> Fixed on a cool chip must obey the fixed speed, not show Protecting at 100%.
+        cfg.mode = Mode::Fixed { rpm: 3000.0 };
+        assert_eq!(c.update(&cfg, Some(55.0), 1.0), (Decision::Rpm { rpm: 3000.0, floor_pct: 0.0 }, Reason::Normal));
+
+        // Same when switching Smart (running at 75% duty, still below the safety band) -> Fixed.
+        cfg.mode = Mode::Smart;
+        c.update(&cfg, Some(75.0), 2.0);
+        assert_eq!(c.duty(), 75.0);
+        cfg.mode = Mode::Fixed { rpm: 3000.0 };
+        assert_eq!(c.update(&cfg, Some(75.0), 3.0), (Decision::Rpm { rpm: 3000.0, floor_pct: 0.0 }, Reason::Normal));
+
+        // Switching to Fixed while already inside the safety band engages the safety floor immediately.
+        cfg.mode = Mode::Smart;
+        c.update(&cfg, Some(90.0), 4.0);
+        cfg.mode = Mode::Fixed { rpm: 3000.0 };
+        assert_eq!(
+            c.update(&cfg, Some(90.0), 5.0),
+            (Decision::Rpm { rpm: 3000.0, floor_pct: 50.0 }, Reason::Protecting)
+        );
+    }
+
+    #[test]
+    fn switching_from_max_to_smart_on_cool_chip_releases_immediately() {
+        let mut cfg = cfg();
+        cfg.mode = Mode::Max;
+        let mut c = Controller::new();
+        c.update(&cfg, Some(50.0), 0.0);
+        cfg.mode = Mode::Smart;
+        assert_eq!(c.update(&cfg, Some(50.0), 1.0), (Decision::System, Reason::Idle));
+    }
+
+    #[test]
+    fn switching_modes_during_critical_preserves_critical_hysteresis() {
+        let mut cfg = cfg();
+        cfg.tuning.fall_tau_s = 0.0;
+        let mut c = Controller::new();
+        assert_eq!(c.update(&cfg, Some(96.0), 0.0), (Decision::Duty { pct: 100.0 }, Reason::Critical));
+        // Switching Smart -> Fixed inside the hysteresis band must stay critical.
+        cfg.mode = Mode::Fixed { rpm: 2000.0 };
+        assert_eq!(c.update(&cfg, Some(92.0), 1.0), (Decision::Duty { pct: 100.0 }, Reason::Critical));
+        // Leaving critical still ramps the safety floor down smoothly from 100%.
+        assert_eq!(
+            c.update(&cfg, Some(87.0), 2.0),
+            (Decision::Rpm { rpm: 2000.0, floor_pct: 100.0 }, Reason::Protecting)
+        );
+    }
+
+    #[test]
+    fn system_mode_never_holds_previous_duty_on_sensor_glitch() {
+        let mut cfg = cfg();
+        let mut c = Controller::new();
+        c.update(&cfg, Some(75.0), 0.0);
+        cfg.mode = Mode::System;
+        assert_eq!(c.update(&cfg, None, 1.0).0, Decision::System);
     }
 }

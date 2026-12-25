@@ -2,7 +2,7 @@
 //! minimal SMC writes and recovery from external interference.
 
 use crate::config::{Config, Mode};
-use crate::controller::{Controller, Decision, Reason};
+use crate::controller::{self, Controller, Decision, Reason};
 use crate::hardware::Hardware;
 use crate::protocol::{FanStatus, MachineInfo, SensorValue, Status};
 use crate::sensors::{self, SensorKey};
@@ -49,6 +49,7 @@ pub struct Engine<H: Hardware> {
     readings: Vec<(SensorKey, f64)>,
     status: Status,
     started: Option<f64>,
+    last_tick: Option<f64>,
 }
 
 impl<H: Hardware> Engine<H> {
@@ -98,6 +99,7 @@ impl<H: Hardware> Engine<H> {
             readings: Vec::new(),
             status,
             started: None,
+            last_tick: None,
         })
     }
 
@@ -162,6 +164,18 @@ impl<H: Hardware> Engine<H> {
     pub fn tick(&mut self, now: f64) -> &Status {
         let t0 = Instant::now();
         let started = *self.started.get_or_insert(now);
+        let sleep_gap =
+            self.last_tick.is_some_and(|prev| now >= prev && now - prev > controller::sleep_gap_s(&self.cfg));
+        self.last_tick = Some(now);
+        if sleep_gap {
+            // macOS resets fans to auto during sleep and `now` includes sleep
+            // time, so an in-flight verification timer from before sleep is stale.
+            for v in &mut self.verify {
+                if matches!(v, Verify::Pending { .. }) {
+                    *v = Verify::Untested;
+                }
+            }
+        }
 
         // 1. Sensors: full scan periodically, otherwise only the hot set.
         let sc = &self.cfg.sensors;
@@ -191,35 +205,48 @@ impl<H: Hardware> Engine<H> {
             (decision, reason) = (Decision::System, Reason::ControlDisabled);
         }
 
-        // 3. Apply.
+        // 3. Read fans and check pending runtime verification before writing.
         let mut last_error = None;
         let mut external = false;
         for i in 0..self.applied.len() {
             let info = self.hw.fans()[i];
-            let reading = self.hw.read_fan(info.index);
-            let reading = match reading {
+            let reading = match self.hw.read_fan(info.index) {
                 Ok(r) => Some(r),
                 Err(e) => {
                     last_error = Some(e);
                     None
                 }
             };
+            self.status.fans[i].reading = reading;
 
-            if let (Verify::Pending { since, target }, Some(r)) = (self.verify[i], reading) {
-                if self.status.writes_enabled {
-                    let target_held = (r.target_rpm - target).abs() <= self.cfg.write_deadband_rpm;
-                    if r.forced && target_held && (r.actual_rpm - target).abs() <= rpm_tolerance(target) {
-                        self.verify[i] = Verify::Passed;
-                    } else if now - since > VERIFY_TIMEOUT_S {
-                        self.disabled = Some(format!(
-                            "fan {} did not respond to control: asked for {:.0} rpm, fan at {:.0} rpm \
-                             (SMC target {:.0}, forced {}). Fans returned to macOS.",
-                            info.index, target, r.actual_rpm, r.target_rpm, r.forced
-                        ));
+            if !matches!(decision, Decision::System) {
+                if let (Verify::Pending { since, target }, Some(r)) = (self.verify[i], reading) {
+                    if self.status.writes_enabled {
+                        let target_held = (r.target_rpm - target).abs() <= self.cfg.write_deadband_rpm;
+                        if r.forced && target_held && (r.actual_rpm - target).abs() <= rpm_tolerance(target) {
+                            self.verify[i] = Verify::Passed;
+                        } else if now - since > VERIFY_TIMEOUT_S {
+                            self.disabled = Some(format!(
+                                "fan {} did not respond to control: asked for {:.0} rpm, fan at {:.0} rpm \
+                                 (SMC target {:.0}, forced {}). Fans returned to macOS.",
+                                info.index, target, r.actual_rpm, r.target_rpm, r.forced
+                            ));
+                        }
                     }
                 }
             }
+        }
 
+        // A failed verification takes effect immediately, before any writes this tick.
+        if self.disabled.is_some() {
+            decision = Decision::System;
+            reason = Reason::ControlDisabled;
+        }
+
+        // Apply to fans.
+        for i in 0..self.applied.len() {
+            let info = self.hw.fans()[i];
+            let reading = self.status.fans[i].reading;
             let wanted = match decision {
                 Decision::System => None,
                 Decision::Duty { pct } => Some(info.rpm_for_duty(pct)),
@@ -229,8 +256,16 @@ impl<H: Hardware> Engine<H> {
             };
 
             let result = match (wanted, self.applied[i]) {
-                (None, Applied::Released) => Ok(()),
+                (None, Applied::Released) => {
+                    if matches!(self.verify[i], Verify::Pending { .. }) {
+                        self.verify[i] = Verify::Untested;
+                    }
+                    Ok(())
+                }
                 (None, _) => {
+                    if matches!(self.verify[i], Verify::Pending { .. }) {
+                        self.verify[i] = Verify::Untested;
+                    }
                     let r = self.hw.release(info.index);
                     if r.is_ok() {
                         self.applied[i] = Applied::Released;
@@ -291,7 +326,6 @@ impl<H: Hardware> Engine<H> {
             }
 
             let fs = &mut self.status.fans[i];
-            fs.reading = reading;
             fs.commanded_rpm = match self.applied[i] {
                 Applied::Target(r) => Some(r),
                 _ => None,
@@ -301,16 +335,6 @@ impl<H: Hardware> Engine<H> {
                 _ if self.disabled.is_some() => Some(false),
                 _ => None,
             };
-        }
-
-        // A failed verification takes effect immediately, not on the next tick.
-        if self.disabled.is_some() && self.applied.iter().any(|a| !matches!(a, Applied::Released)) {
-            if let Err(e) = self.release_all() {
-                last_error = Some(e);
-            }
-            decision = Decision::System;
-            reason = Reason::ControlDisabled;
-            self.status.fans.iter_mut().for_each(|f| f.commanded_rpm = None);
         }
 
         // 4. Report.
@@ -337,6 +361,9 @@ impl<H: Hardware> Engine<H> {
     pub fn release_all(&mut self) -> Result<(), String> {
         let mut err = None;
         for i in 0..self.applied.len() {
+            if matches!(self.verify[i], Verify::Pending { .. }) {
+                self.verify[i] = Verify::Untested;
+            }
             let idx = self.hw.fans()[i].index;
             match self.hw.release(idx) {
                 Ok(()) => self.applied[i] = Applied::Released,
@@ -511,5 +538,75 @@ mod tests {
         assert!(!e.hardware_mut().read_fan(0).unwrap().forced);
         e.tick(2.0);
         assert_eq!(e.status().smc_writes, writes, "no repeated releases");
+    }
+
+    #[test]
+    fn releasing_to_system_mode_during_verification_does_not_disable_control() {
+        let mut e = Engine::new(hot(SimHardware::new()), Config::default()).unwrap();
+        // Start controlling -> fans enter Verify::Pending.
+        e.tick(0.0);
+        // User switches to macOS mode before fans finish spinning up.
+        e.set_config(Config { mode: Mode::System, ..Config::default() }).unwrap();
+        run(&mut e, 1, (VERIFY_TIMEOUT_S as u32) + 5);
+        assert_eq!(e.control_disabled(), None, "releasing to macOS must not trip verification");
+        assert_eq!(e.status().reason, Reason::Normal);
+        // Turning control back on starts a fresh verification window and passes.
+        e.set_config(Config { mode: Mode::Smart, ..Config::default() }).unwrap();
+        run(&mut e, 40, 55);
+        assert_eq!(e.control_disabled(), None);
+        assert!(e.status().fans.iter().all(|f| f.verified == Some(true)));
+    }
+
+    #[test]
+    fn sensor_failure_during_verification_does_not_disable_control() {
+        let mut cfg = Config::default();
+        cfg.safety.max_sensor_failures = 1;
+        let mut e = Engine::new(hot(SimHardware::new()), cfg).unwrap();
+        e.tick(0.0);
+        e.hardware_mut().fail_reads = true;
+        run(&mut e, 1, (VERIFY_TIMEOUT_S as u32) + 5);
+        assert_eq!(e.control_disabled(), None, "sensor failure release must not permanently disable control");
+        assert_eq!(e.status().reason, Reason::SensorFailure);
+        e.hardware_mut().fail_reads = false;
+        run(&mut e, 40, 55);
+        assert_eq!(e.control_disabled(), None);
+        assert!(e.status().fans.iter().all(|f| f.verified == Some(true)));
+    }
+
+    #[test]
+    fn sleep_during_verification_does_not_disable_control() {
+        let mut e = Engine::new(hot(SimHardware::new()), Config::default()).unwrap();
+        e.tick(0.0);
+        // Simulate sleeping for 2 minutes right after the first write: macOS resets fans
+        // during sleep and monotonic clock jumps past VERIFY_TIMEOUT_S.
+        e.hardware_mut().system_reset();
+        e.tick(120.0);
+        assert_eq!(e.control_disabled(), None, "sleeping while verification is pending must not disable control");
+        run(&mut e, 121, 136);
+        assert_eq!(e.control_disabled(), None);
+        assert!(e.status().fans.iter().all(|f| f.verified == Some(true)));
+    }
+
+    #[test]
+    fn failed_verification_releases_without_extra_set_target_write() {
+        let mut e = Engine::new(hot(SimHardware::new()), Config::default()).unwrap();
+        e.hardware_mut().reclaim_forced = true;
+        e.tick(0.0);
+        // Advance just up to the timeout boundary.
+        let mut last_t = 0;
+        for t in 1..=(VERIFY_TIMEOUT_S as u32) {
+            e.hardware_mut().advance(1.0, 75.0);
+            e.tick(t as f64);
+            last_t = t;
+        }
+        assert_eq!(e.control_disabled(), None);
+        let writes_before = e.hardware().writes;
+        // Next tick exceeds VERIFY_TIMEOUT_S: should only release the 2 fans, not write targets first.
+        e.hardware_mut().advance(1.0, 75.0);
+        e.tick((last_t + 1) as f64);
+        assert!(e.control_disabled().is_some());
+        assert_eq!(e.status().reason, Reason::ControlDisabled);
+        assert!(e.status().fans.iter().all(|f| f.verified == Some(false)));
+        assert_eq!(e.hardware().writes - writes_before, 2, "must only release fans on failure tick");
     }
 }
